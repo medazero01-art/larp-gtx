@@ -20,6 +20,8 @@ developer or publisher.
 
 ---
 
+> **GTX 16 series:** this fork's `gtx16-ray-miss` branch fixes the white or black lighting on DXR tier 1.0 cards. See **[docs/gtx16.md](docs/gtx16.md)**.
+
 ## Documentation Hub
 
 | Guide | What It Covers |
