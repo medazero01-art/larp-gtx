@@ -20,6 +20,9 @@ jobs:
       - name: Indirect light stand-in tests (its passes compile with the system's compiler)
         if: github.ref_name == 'gtx16-ambient'
         run: cargo test -p larp-gpu --lib ambient
+      - name: Keyboard tests (Alt + wheel presses R2 part way)
+        if: github.ref_name == 'gtx16-ambient'
+        run: cargo test -p larp-hle --lib wheel_presses_r2
       - name: Build
         run: cargo build --release -p larp
       - name: Package (copy its contents into Larp\bin)

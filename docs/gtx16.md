@@ -52,3 +52,9 @@ first frame that needs them (a thread of their own); the title's shader cache is
 | `LARP_AMBIENT_SHADE` | `1,0.6` | strength and radius (metres) of the shade in creases |
 | `LARP_AMBIENT_HOLD` | `0` | share of the room's slow mean, for rooms that go dark when their lamp leaves the view |
 | `LARP_RAYMISS_KEEP` | unset | `1` runs the miss program (the sky in reflections again) |
+
+## Keyboard: minigames
+
+Hold `right_stick_mouse` (Alt): the mouse steers the right stick (turning it to start a vehicle), and the
+wheel presses R2 part way, a tenth a notch, held where the wheel leaves it (cutting a lock). Letting go of Alt
+lets go of R2. Without Alt the wheel cycles weapons and stations as before.

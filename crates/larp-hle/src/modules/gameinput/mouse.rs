@@ -138,6 +138,21 @@ static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The progressive right trigger while `right_stick_mouse` (Alt) is held, in
+/// wheel units ([`wheel_trigger`]).
+static WHEEL_TRIGGER: AtomicI32 = AtomicI32::new(0);
+/// A wheel notch (`WHEEL_DELTA`): a tenth of the progressive right trigger.
+const NOTCH: i32 = 120;
+const WHEEL_TRIGGER_FULL: i32 = 10 * NOTCH;
+
+/// The progressive right trigger, in wheel units, after `wheel` (this poll's
+/// turn of the wheel, up positive): while `held` (`right_stick_mouse`, the
+/// minigames' key) each notch up presses R2 a tenth further and each notch
+/// down a tenth less, and it stays where the wheel leaves it (cutting,
+/// pumping: minigames that ask for R2 pressed part way). Let go with the key.
+fn wheel_trigger(level: i32, wheel: i32, held: bool) -> i32 {
+    if held { level.saturating_add(wheel).clamp(0, WHEEL_TRIGGER_FULL) } else { 0 }
+}
 /// Cached map-open flag updated every 8 ms poll so high-rate `WM_INPUT` packets
 /// avoid calling `mapmouse::is_map_active()` during live captured gameplay (with
 /// a 50 ms staleness guard for hybrid `HOST_PAD_USED` sessions).
@@ -328,7 +343,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "right_stick_mouse",
         aliases: &["rightstickmouse"],
         label: "Mouse -> Right stick",
-        about: "Hold under LARP_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).",
+        about: "Hold under LARP_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames); while held, the wheel presses R2 part way, a tenth a notch (let go with the key).",
         default_text: "Alt",
     },
     ControlMeta {
@@ -2677,7 +2692,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
+    // Alt held (`right_stick_mouse`): the wheel presses R2 part way
+    // ([`wheel_trigger`]); else it cycles weapons and stations (D-pad).
+    let pressed_part_way = wheel_trigger(WHEEL_TRIGGER.load(Ordering::Relaxed), wheel, rs_mouse_held);
+    WHEEL_TRIGGER.store(pressed_part_way, Ordering::Relaxed);
+    if rs_mouse_held {
+        if wheel != 0 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!("mouse & keyboard: Alt + wheel presses R2 part way (a tenth a notch)"));
+        }
+    } else if wheel > 0 {
         buttons |= LEFT;
     } else if wheel < 0 {
         buttons |= RIGHT;
@@ -2697,7 +2721,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     };
     let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
-    let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
+    let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT)
+        .max(pressed_part_way as f32 / WHEEL_TRIGGER_FULL as f32);
     let mut left_y = on(cfg.move_up) - on(cfg.move_down);
     let mut left_x = on(cfg.move_right) - on(cfg.move_left);
     if driving {
@@ -2818,6 +2843,20 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_presses_r2_part_way_while_alt_is_held() {
+        // A notch up a tenth, held where the wheel leaves it, never past full or under none.
+        assert_eq!(wheel_trigger(0, NOTCH, true), NOTCH);
+        assert_eq!(wheel_trigger(3 * NOTCH, 0, true), 3 * NOTCH);
+        assert_eq!(wheel_trigger(3 * NOTCH, -NOTCH, true), 2 * NOTCH);
+        assert_eq!(wheel_trigger(9 * NOTCH, 5 * NOTCH, true), WHEEL_TRIGGER_FULL);
+        assert_eq!(wheel_trigger(NOTCH, -5 * NOTCH, true), 0);
+        // Smooth wheels send less than a notch at a time.
+        assert_eq!(wheel_trigger(0, 30, true), 30);
+        // Alt let go: R2 let go.
+        assert_eq!(wheel_trigger(7 * NOTCH, NOTCH, false), 0);
+    }
 
     fn ks(vk: u8) -> KeyState {
         KeyState {
