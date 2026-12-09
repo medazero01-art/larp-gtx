@@ -1585,6 +1585,50 @@ impl HostHeap {
         self.keep_shown(index, buffer);
     }
 
+    /// Makes slot `index` (a dynamic one) a view of level 0 of texture
+    /// `resource` (description `desc`) in `format`, for the stand-in for the
+    /// indirect light (`crate::ambient`): an unordered access view (of every
+    /// slice of a volume) or a 2D shader resource view.
+    pub(crate) fn texture_view_at(
+        &self,
+        index: u32,
+        resource: &ID3D12Resource,
+        desc: &D3D12_RESOURCE_DESC,
+        format: DXGI_FORMAT,
+        unordered: bool,
+    ) {
+        let Some(host) = host() else { return };
+        // SAFETY: a slot of our heap and a live texture; the views name
+        // level 0 and the slices it has.
+        unsafe {
+            if unordered {
+                let mut view = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: format, ..Default::default() };
+                if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                    view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                    view.Anonymous.Texture3D =
+                        D3D12_TEX3D_UAV { MipSlice: 0, FirstWSlice: 0, WSize: u32::from(desc.DepthOrArraySize) };
+                } else {
+                    view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                    view.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 };
+                }
+                host.device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&view), self.cpu(index));
+            } else {
+                let mut view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    ..Default::default()
+                };
+                view.Anonymous.Texture2D =
+                    D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 };
+                host.device.CreateShaderResourceView(resource, Some(&view), self.cpu(index));
+            }
+            crate::shows::wrote(self.cpu(index), Some(resource), "a view of the stand-in for the indirect light");
+        }
+        self.set_shift(index, 0);
+        self.keep_shown(index, resource);
+    }
+
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {

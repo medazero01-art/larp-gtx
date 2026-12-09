@@ -748,7 +748,7 @@ fn nvidia_shadow_policy(
 /// (GTX 10 and 16 series), which has no inline ray queries and refuses their
 /// pipelines. Their dispatches then run (light probes see the sky, traced
 /// shadows are lit) instead of being dropped, which left what they write unset.
-fn ray_miss() -> bool {
+pub(crate) fn ray_miss() -> bool {
     static MISS: OnceLock<bool> = OnceLock::new();
     *MISS.get_or_init(|| {
         let asked = std::env::var("LARP_RAY_MISS").ok();

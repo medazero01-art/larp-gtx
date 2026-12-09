@@ -2588,6 +2588,167 @@ impl State {
         self.host_roots[1] = 0;
     }
 
+    /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of: its
+    /// first root constant (`crate::ambient::MISS_OPAQUE` for opaque ones); `u32::MAX` if unknown.
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque surfaces, left
+    /// out while every ray is a miss (`crate::ambient::miss_left_out`): it would give every ray
+    /// the screen-space march did not resolve the sky's light, and floors indoors mirror the sky.
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && crate::ambient::miss_left_out()
+            && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
+    }
+
+    /// The stand-in for the indirect light after a dispatch of `p` (`crate::ambient`), its
+    /// views made in dynamic slots of the bound view heap. Whether it recorded anything (the
+    /// list's compute root signature and pipeline are then ours).
+    fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, RADIANCE, Role, Views};
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let at = match role {
+            Role::Resolve => LIGHT,
+            Role::Radiance => RADIANCE,
+            Role::Air => AIR,
+            Role::Alpha => ALPHA,
+            Role::Miss => return false,
+        };
+        let heap = match self.heaps[0] {
+            0 => return false,
+            h => crate::descriptor::heap(h as This),
+        };
+        let Some(host) = heap.host() else {
+            return false;
+        };
+        // A view of a depth-stencil texture's stencil plane is no depth.
+        fn stencil(words: Option<&[u32; 10]>) -> bool {
+            words.is_some_and(|d| matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1))
+        }
+        // The host texture of the view at a table place the program names
+        // (`kind`), its description, and the format the title's view gives.
+        let texture_at = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            t.used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let (resource, words) = match view {
+                View::Shader(r, d) | View::Unordered(r, _, d) => (r, d),
+                _ => return None,
+            };
+            if kind == ResourceType::Srv && stencil(words.as_ref()) {
+                return None;
+            }
+            let texture = crate::resource::host_resource(resource as This)?.clone();
+            // SAFETY: a live resource.
+            let desc = unsafe { texture.GetDesc() };
+            let viewed = words
+                .map(|d| DXGI_FORMAT(crate::resource::pc_format(d[0]) as i32))
+                .filter(|f| *f != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN);
+            Some((texture, desc, viewed))
+        };
+        let want = crate::ambient::image_format(role);
+        let volume = crate::ambient::volume(role);
+        let Some((image, of, viewed)) = texture_at(ResourceType::Uav, at) else {
+            once!(?role, "stand-in for the indirect light: the program's image is not where it was found");
+            return false;
+        };
+        let dimension = if volume { D3D12_RESOURCE_DIMENSION_TEXTURE3D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D };
+        // (A view's format, else the texture's; R32_UINT also from its
+        // typeless family.)
+        let format = match viewed.unwrap_or(of.Format) {
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS => {
+                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT
+            }
+            f => f,
+        };
+        if of.Dimension != dimension
+            || (!volume && of.DepthOrArraySize != 1)
+            || format != want
+            || !of.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        {
+            once!(
+                ?role,
+                format = format.0,
+                texture_format = of.Format.0,
+                dimension = of.Dimension.0,
+                "stand-in for the indirect light: the program's image is another one, left alone"
+            );
+            return false;
+        }
+        // The scene's depth, for the resolve: at its usual place, else the
+        // first depth of the image's size among the program's tables.
+        let depth = if role == Role::Resolve {
+            let fits = |d: &D3D12_RESOURCE_DESC| {
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && d.DepthOrArraySize == 1
+                    && (d.Width, d.Height) == (of.Width, of.Height)
+                    && crate::ambient::depth_view_format(d.Format).is_some()
+                    && !d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+            };
+            let found = texture_at(ResourceType::Srv, DEPTH).filter(|(_, d, _)| fits(d)).or_else(|| {
+                t.used
+                    .iter()
+                    .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                    .filter_map(|u| texture_at(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+                    .find(|(_, d, _)| fits(d))
+            });
+            let Some(found) = found else {
+                once!("stand-in for the indirect light: no depth of the picture among the resolve's tables");
+                return false;
+            };
+            Some(found)
+        } else {
+            None
+        };
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let Some(image_slot) = self.single(heap_key, host) else {
+            return false;
+        };
+        host.texture_view_at(image_slot, &image, &of, want, true);
+        let image_handle = host.gpu_handle(image_slot);
+        let (depth_handle, depth_size) = match &depth {
+            Some((texture, d, _)) => {
+                let Some(slot) = self.single(heap_key, host) else {
+                    return false;
+                };
+                let Some(format) = crate::ambient::depth_view_format(d.Format) else {
+                    return false;
+                };
+                host.texture_view_at(slot, texture, d, format, false);
+                (host.gpu_handle(slot), [d.Width as u32, d.Height])
+            }
+            None => (image_handle, [of.Width as u32, of.Height]),
+        };
+        crate::ambient::after(
+            list,
+            role,
+            &Views {
+                image: image_handle,
+                depth: depth_handle,
+                size: [of.Width as u32, of.Height],
+                slices: u32::from(of.DepthOrArraySize),
+                depth_size,
+            },
+        )
+    }
+
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
     /// list has nothing set, so what the title set so far is set again.
@@ -3967,6 +4128,9 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -4008,6 +4172,15 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        // The stand-in for the indirect light after the programs it follows
+        // (`crate::ambient`): it sets its own root signature and pipeline.
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on(role)
+            && ![x, y, z].contains(&0)
+            && self.ambient(list, p, role)
+        {
+            self.host_compute_lost();
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6550,6 +6723,10 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        // (done: left out, as a direct dispatch of it is)
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            return true;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the

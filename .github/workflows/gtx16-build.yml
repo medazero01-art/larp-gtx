@@ -2,7 +2,7 @@ name: GTX 16 build
 
 on:
   push:
-    branches: [gtx16-ray-miss]
+    branches: [gtx16-ray-miss, gtx16-ambient]
   workflow_dispatch:
 
 permissions:
@@ -17,6 +17,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Shader replacement tests
         run: cargo test -p larp-gpu --lib shader_replace
+      - name: Indirect light stand-in tests (its passes compile with the system's compiler)
+        if: github.ref_name == 'gtx16-ambient'
+        run: cargo test -p larp-gpu --lib ambient
       - name: Build
         run: cargo build --release -p larp
       - name: Package (copy its contents into Larp\bin)
@@ -31,6 +34,6 @@ jobs:
           if ($n -ne $want) { throw "ray-miss has $n shaders, expected $want" }
       - uses: actions/upload-artifact@v4
         with:
-          name: larp-gtx16-${{ github.sha }}
+          name: larp-${{ github.ref_name }}-${{ github.sha }}
           path: package
           if-no-files-found: error

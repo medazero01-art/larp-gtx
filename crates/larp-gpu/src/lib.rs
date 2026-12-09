@@ -69,6 +69,7 @@ pub mod passrec;
 mod copystat;
 pub mod descriptor;
 pub mod device;
+mod ambient;
 mod draw;
 mod perf_flags;
 pub mod dxgi;
