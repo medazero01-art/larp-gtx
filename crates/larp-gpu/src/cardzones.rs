@@ -953,9 +953,46 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
     }))
 }
 
+/// Names read in the programs' containers ([`found_name`]), by hash.
+static FOUND: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
+
+/// With the sums on: the name a program's container holds (`CS_...`,
+/// `PS_...`), noted for [`program`]. Called once per container.
+pub(crate) fn found_name(hash: &str, container: &[u8]) {
+    if !times() {
+        return;
+    }
+    if let Some(name) = name_in(container) {
+        FOUND.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(hash.to_owned(), name);
+    }
+}
+
+/// The longest identifier in `bytes` that starts with a stage's prefix
+/// (`CS_`, `PS_`, `VS_`, `MS_`, `AS_`, `GS_`, `HS_`, `DS_`) and has at least
+/// six characters.
+fn name_in(bytes: &[u8]) -> Option<String> {
+    const PREFIXES: [&[u8]; 8] = [b"CS_", b"PS_", b"VS_", b"MS_", b"AS_", b"GS_", b"HS_", b"DS_"];
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut best: Option<&[u8]> = None;
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if bytes[i + 2] == b'_' && (i == 0 || !ident(bytes[i - 1])) && PREFIXES.iter().any(|p| bytes[i..].starts_with(p)) {
+            let end = i + bytes[i..].iter().take_while(|&&b| ident(b)).count();
+            let word = &bytes[i..end];
+            if word.len() >= 6 && best.is_none_or(|b| word.len() > b.len()) {
+                best = Some(word);
+            }
+            i = end.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    best.map(|b| String::from_utf8_lossy(b).into_owned())
+}
+
 /// A program's name in a mark: the name the names file gives its hash
-/// (`LARP_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once),
-/// else its stage and hash. With the sums on, the stage and hash follow a
+/// (`LARP_SHADER_NAMES`: a file of lines `hash<TAB>name`, read once), else
+/// the one its container holds ([`found_name`]), else its stage and hash. With the sums on, the stage and hash follow a
 /// name: the sums are read to find a program by.
 pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
     static NAMES: OnceLock<std::collections::HashMap<String, String>> = OnceLock::new();
@@ -970,9 +1007,24 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             })
             .collect()
     });
-    match names.get(hash) {
+    let found = || FOUND.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|f| f.get(hash).cloned());
+    match names.get(hash).cloned().or_else(found).as_ref() {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::name_in;
+
+    #[test]
+    fn names_in_containers() {
+        assert_eq!(name_in(b"\0\0main\0CS_ScreenProbes_TemporalResolve_Diffuse\0x").as_deref(), Some("CS_ScreenProbes_TemporalResolve_Diffuse"));
+        // The longest of several; not inside another word; too short ones left.
+        assert_eq!(name_in(b"PS_A\0xPS_Wrong\0PS_Deferred_Lighting\0").as_deref(), Some("PS_Deferred_Lighting"));
+        assert_eq!(name_in(b"no names here CS_").as_deref(), None);
+        assert_eq!(name_in(b"").as_deref(), None);
     }
 }
