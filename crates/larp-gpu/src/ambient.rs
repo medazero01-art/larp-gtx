@@ -22,8 +22,12 @@
 //! The reflections' miss program for opaque surfaces (`CS_RayMiss`) gives
 //! every ray the screen-space march did not resolve the sky's light: with
 //! every ray a miss, floors indoors mirror the sky (bluish, burnt). Its
-//! dispatches are left out (`crate::draw`, `sky_miss_left_out`); those rays
-//! keep what the screen-space passes found.
+//! dispatches are left out, and those of its program for transparent
+//! surfaces too (glass, glasses, screens mirrored the sky); in their place
+//! every texel of the rays' image takes the light around the surface seen
+//! there ([`Role::Miss`], the fill): left out alone, the texels kept earlier
+//! frames' bytes (blocks on glossy surfaces). The screen-space resolve that
+//! comes next still writes what it found over it.
 //!
 //! Ported from Darner (`crates/darner-gpu/src/ambient.rs` and its calls in
 //! `draw.rs`, GPL-3.0-or-later), with its defaults: the estimate at 0.8, the
@@ -32,7 +36,8 @@
 //! 4f45ab88, cd9f78ce), leaving the miss program out is BaRian29's
 //! (5c212d21b), the magenta filter VIctory-Belobug-AMD's, the room hold
 //! #305's, the near air dheerajc8073's (23e8243c3). Not ported: the
-//! reflection estimate, the band with ray tracing, the neutral probes.
+//! directional reflection estimate, the band with ray tracing, the neutral
+//! probes.
 //!
 //! Settings (read once):
 //! - `LARP_AMBIENT`: `0`/`off` the title's own light; a number the share of
@@ -41,6 +46,9 @@
 //!   (default 1; 0 off), `LARP_AMBIENT_SHADE=<strength>,<metres>` (1,0.6),
 //!   `LARP_AMBIENT_HOLD=<share>` (0), `LARP_AMBIENT_ONCE=1`,
 //!   `LARP_AMBIENT_CHROMA_SCRUB=1`, `LARP_AMBIENT_AIR_ROOM=1`.
+//! - `LARP_AMBIENT_REFLECT=<share>` (default 0.8; 0: off, the opaque
+//!   surfaces' miss program left out and the transparent ones' run): share of
+//!   the light around that reflections whose rays found nothing take.
 //! - `LARP_RAYMISS_KEEP=1`: the miss program runs (the sky in reflections).
 
 use std::sync::OnceLock;
@@ -102,8 +110,13 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 pub(crate) const AIR: (u8, u32) = (1, 32);
 pub(crate) const ALPHA: (u8, u32) = (1, 24);
-/// The miss program's first root constant: which surfaces its rays are of.
+/// Where the miss program writes the reflected light (R11G11B10, half the
+/// picture's size).
+pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
+/// The miss program's first root constant: which surfaces its rays are of
+/// (then water's, left as the title has them).
 pub(crate) const MISS_OPAQUE: u32 = 0;
+pub(crate) const MISS_ALPHA: u32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -213,6 +226,43 @@ pub(crate) fn on(role: Role) -> bool {
         Role::Air => air() > 0.0 && !matches!(set, Set::Constant(_)),
         Role::Alpha => alpha() > 0.0 && !matches!(set, Set::Constant(_)),
         Role::Resolve | Role::Radiance => true,
+    }
+}
+
+/// The share of the light around that reflections whose rays found nothing
+/// take (`LARP_AMBIENT_REFLECT`, 0.8; 0 off).
+fn reflect() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| multiple("LARP_AMBIENT_REFLECT", "0.8"))
+}
+
+/// What becomes of a dispatch of the reflections' miss program.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Miss {
+    /// It runs (the sky's light).
+    Run,
+    /// Left out: its rays keep what the image held.
+    LeaveOut,
+    /// Left out, its image filled with the light around ([`after`]); if
+    /// the fill cannot be recorded (its passes not made yet, its image not
+    /// found), left out with `leave_out_without`, else run.
+    Fill { leave_out_without: bool },
+}
+
+/// What becomes of a dispatch of the miss program for surfaces `layer`
+/// (its first root constant): every ray a miss and not `LARP_RAYMISS_KEEP=1`,
+/// the opaque ones' is left out; with the fill on (`LARP_AMBIENT_REFLECT`),
+/// the opaque and transparent ones' are filled instead. Water's runs.
+pub(crate) fn miss(layer: u32) -> Miss {
+    if !miss_left_out() {
+        return Miss::Run;
+    }
+    let fill = reflect() > 0.0 && set() != Set::Off;
+    match layer {
+        MISS_OPAQUE if fill => Miss::Fill { leave_out_without: true },
+        MISS_OPAQUE => Miss::LeaveOut,
+        MISS_ALPHA if fill => Miss::Fill { leave_out_without: false },
+        _ => Miss::Run,
     }
 }
 
@@ -389,6 +439,38 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 
 
 
+#ifdef BOUND
+RWTexture2D<float3> reflected : register(u0);
+// The same image where the scene's depth was not among the program's tables
+// (no point, no normal, so no reflected direction): each texel takes the
+// light the points around the surface seen there hold, whatever its
+// direction, and the room's slow mean before any point was gathered.
+// `level` and `constant` as above.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void bound_light(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float4 room = cells[CELLS];
+    if (room.a == 0.0) return;
+    float3 found = room.rgb;
+    if (points[POINTS_READY].x > 0.0) {
+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+        uint at0 = (q.y * PX + q.x) * 3;
+        float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        found = lerp(seen_there, found, 0.2);
+    }
+    found *= level;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float3 was = reflected[at.xy];
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    float has = dot(was, LUMA);
+    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    reflected[at.xy] = lerp(found, was, constant);
+}
+#endif
+
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
@@ -525,6 +607,7 @@ struct Pass {
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
+    fill: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -576,6 +659,7 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline(if asked("LARP_AMBIENT_AIR_ROOM") { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
+    let fill = pipeline("BOUND", s!("bound_light"))?;
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
@@ -584,6 +668,7 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
         gather,
         raise,
         air,
+        fill,
         cells: buffer(device, CELL_BYTES)?,
         points: buffer(device, POINT_BYTES)?,
     })
@@ -661,10 +746,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
-    let (level, constant) = match set() {
-        Set::Off => return false,
-        Set::Estimate(level) => (level, 0.0f32),
-        Set::Constant(level) => (0.0, level),
+    let (level, constant) = match (role, set()) {
+        (_, Set::Off) => return false,
+        // The fill: that share of the light around, none of the title's sky.
+        (Role::Miss, _) => (reflect(), 0.0f32),
+        (_, Set::Estimate(level)) => (level, 0.0f32),
+        (_, Set::Constant(level)) => (0.0, level),
     };
     {
         use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -725,7 +812,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
-            Role::Miss => {}
+            Role::Miss => run(&pass.fill, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
         }
     }
     true
@@ -781,6 +868,7 @@ mod tests {
                 ("RAISE", s!("raise")),
                 ("AIR", s!("clear_air")),
                 ("AIR\n#define AIR_ROOM", s!("clear_air")),
+                ("BOUND", s!("bound_light")),
             ] {
                 let code = crate::host::compile(&format!("#define {part}\n#define HOLD {hold:?}\n{SOURCE}"), entry, s!("cs_5_1"));
                 assert!(code.is_ok_and(|c| !c.is_empty()), "{part} did not compile");

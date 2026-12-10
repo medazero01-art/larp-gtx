@@ -39,7 +39,8 @@ With every ray a miss, the diffuse light the title resolves is the sky's outdoor
 (dark walls, ceilings and people), and the reflections' miss program gives floors indoors the sky's light (bluish,
 burnt). This branch ports Darner's stand-in (`crates/larp-gpu/src/ambient.rs`, GPL-3.0-or-later): after the
 title's diffuse resolve the light is raised to an estimate made from what the screen shows; the air of rooms and
-transparent surfaces are bounded by the light around; the opaque surfaces' miss program is left out.
+transparent surfaces are bounded by the light around; the reflections' miss program (opaque and transparent
+surfaces) is left out and its image filled with the light around the surface seen there.
 
 It runs only where the replacements trace with every ray a miss (`LARP_RAY_MISS`). Its few passes compile at the
 first frame that needs them (a thread of their own); the title's shader cache is not touched.
@@ -51,6 +52,7 @@ first frame that needs them (a thread of their own); the title's shader cache is
 | `LARP_AMBIENT_ALPHA` | `1` | the same for transparent surfaces and particles; `0` off |
 | `LARP_AMBIENT_SHADE` | `1,0.6` | strength and radius (metres) of the shade in creases |
 | `LARP_AMBIENT_HOLD` | `0` | share of the room's slow mean, for rooms that go dark when their lamp leaves the view |
+| `LARP_AMBIENT_REFLECT` | `0.8` | share of the light around in reflections whose rays found nothing; `0`: opaque left out, transparent the sky |
 | `LARP_RAYMISS_KEEP` | unset | `1` runs the miss program (the sky in reflections again) |
 
 ## Keyboard: minigames

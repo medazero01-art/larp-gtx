@@ -2602,13 +2602,16 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether this dispatch of `p` is the reflections' miss program for opaque surfaces, left
-    /// out while every ray is a miss (`crate::ambient::miss_left_out`): it would give every ray
-    /// the screen-space march did not resolve the sky's light, and floors indoors mirror the sky.
-    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && crate::ambient::miss_left_out()
-            && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
+    /// What becomes of this dispatch of `p` if it is the reflections' miss program
+    /// (`crate::ambient::miss`): while every ray is a miss it would give every ray the
+    /// screen-space march did not resolve the sky's light (floors, glass and screens indoors
+    /// mirror the sky).
+    fn miss_now(&self, p: &HostPipeline) -> crate::ambient::Miss {
+        if p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss) {
+            crate::ambient::miss(self.miss_layer(p))
+        } else {
+            crate::ambient::Miss::Run
+        }
     }
 
     /// The stand-in for the indirect light after a dispatch of `p` (`crate::ambient`), its
@@ -2616,6 +2619,7 @@ impl State {
     /// list's compute root signature and pipeline are then ours).
     fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, RADIANCE, Role, Views};
+        const R11G11B10_FLOAT: i32 = 26;
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -2624,7 +2628,7 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Alpha => ALPHA,
-            Role::Miss => return false,
+            Role::Miss => crate::ambient::MISS_LIGHT,
         };
         let heap = match self.heaps[0] {
             0 => return false,
@@ -2665,7 +2669,22 @@ impl State {
         };
         let want = crate::ambient::image_format(role);
         let volume = crate::ambient::volume(role);
-        let Some((image, of, viewed)) = texture_at(ResourceType::Uav, at) else {
+        // Variants of the miss program bind the rays' image elsewhere in
+        // their tables: then the first 2D R11G11B10 image there.
+        let image = texture_at(ResourceType::Uav, at).or_else(|| {
+            (role == Role::Miss)
+                .then(|| {
+                    t.used
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                        .filter_map(|u| texture_at(ResourceType::Uav, (u.slot, u.table_offset_dwords)))
+                        .find(|(_, d, _)| {
+                            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == R11G11B10_FLOAT
+                        })
+                })
+                .flatten()
+        });
+        let Some((image, of, viewed)) = image else {
             once!(?role, "stand-in for the indirect light: the program's image is not where it was found");
             return false;
         };
@@ -4128,12 +4147,22 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if self.sky_miss_left_out(p) {
+        let miss = self.miss_now(p);
+        if miss == crate::ambient::Miss::LeaveOut {
             return;
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
+        }
+        if let crate::ambient::Miss::Fill { leave_out_without } = miss {
+            if self.ambient(list, p, crate::ambient::Role::Miss) {
+                self.host_compute_lost();
+                return;
+            }
+            if leave_out_without {
+                return;
+            }
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -6723,9 +6752,21 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
-        // (done: left out, as a direct dispatch of it is)
-        if kind == DISPATCH && self.sky_miss_left_out(p) {
-            return true;
+        // (done: left out or filled, as a direct dispatch of it is)
+        if kind == DISPATCH {
+            match self.miss_now(p) {
+                crate::ambient::Miss::Run => {}
+                crate::ambient::Miss::LeaveOut => return true,
+                crate::ambient::Miss::Fill { leave_out_without } => {
+                    if self.bind(list, p, true) && self.ambient(list, p, crate::ambient::Role::Miss) {
+                        self.host_compute_lost();
+                        return true;
+                    }
+                    if leave_out_without {
+                        return true;
+                    }
+                }
+            }
         }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
